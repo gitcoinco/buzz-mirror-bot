@@ -937,15 +937,18 @@ def open_pr(buzz_owner, repo_id, branch, sha, gh_repo):
 # --------------------------------------------------------------------------
 
 
-def halt(state, repo_id, reason, detail):
-    """Sticky by reason: re-post only when the reason changes, so a persistent
-    halt is one message rather than one per tick. The message names the cost,
+def halt(state, repo_id, reason, detail, sticky=None):
+    """Sticky by reason (and `sticky`, when given): re-post only when either
+    changes, so a persistent halt is one message rather than one per tick, but
+    a halt whose subject changed (a different set of moved tags) says so. The message names the cost,
     because 'mirror halted' reads as cosmetic and it is not - Coolify deploys
     from GitHub, so a halt freezes this repo's deploys."""
     prev = state.get(repo_id, {})
-    if prev.get("halted") == reason:
+    if prev.get("halted") == reason and prev.get("sticky") == sticky:
         return
     state[repo_id] = {"halted": reason, "since": int(time.time())}
+    if sticky is not None:
+        state[repo_id]["sticky"] = sticky
     save_state(state)
     log(f"HALT {repo_id}: {reason} - {detail}")
     if repo_id.endswith("@tags"):
@@ -962,7 +965,8 @@ def halt(state, repo_id, reason, detail):
 def clear_halt(state, repo_id):
     if state.get(repo_id, {}).get("halted"):
         log(f"{repo_id}: halt cleared")
-        post(f"Mirror recovered: `{repo_id}` is in sync again. Deploys unfrozen.")
+        post(f"Mirror recovered: `{repo_id}` is in sync again."
+             + ("" if repo_id.endswith("@tags") else " Deploys unfrozen."))
     state[repo_id] = {}
     save_state(state)
 
@@ -1132,6 +1136,15 @@ def remote_tags(d, url):
     return tags
 
 
+TAG_CHUNK = 100  # refspecs per fetch/push: bounds one pack on a first enable
+
+
+def drop_buzz_tags(d):
+    refs = git(d, "for-each-ref", "--format=%(refname)", "refs/buzz-tags/").split()
+    for r in refs:
+        git(d, "update-ref", "-d", r)
+
+
 def push_tags(buzz_owner, repo_id, gh_repo, token, state):
     """Carry Buzz's tags to GitHub (MIRROR_PUSH_TAGS).
 
@@ -1156,10 +1169,18 @@ def push_tags(buzz_owner, repo_id, gh_repo, token, state):
         moved = sorted(n for n in buzz_tags if n in gh_tags and gh_tags[n] != buzz_tags[n])
         if new:
             # Into a private namespace, never refs/tags: this clone is shared
-            # with main's reconcile, which fetches with --no-tags.
-            git(d, "fetch", "-q", "--no-tags", buzz,
-                *[f"+refs/tags/{n}:refs/buzz-tags/{n}" for n in new])
-            git(d, "push", gh, *[f"refs/buzz-tags/{n}:refs/tags/{n}" for n in new])
+            # with main's reconcile, which fetches with --no-tags. Emptied
+            # before and after, so a deleted Buzz tag `x` can never block a
+            # later `x/y` (ref D/F conflict) and nothing pins dead objects.
+            try:
+                drop_buzz_tags(d)
+                for i in range(0, len(new), TAG_CHUNK):
+                    chunk = new[i:i + TAG_CHUNK]
+                    git(d, "fetch", "-q", "--no-tags", buzz,
+                        *[f"+refs/tags/{n}:refs/buzz-tags/{n}" for n in chunk])
+                    git(d, "push", gh, *[f"refs/buzz-tags/{n}:refs/tags/{n}" for n in chunk])
+            finally:
+                drop_buzz_tags(d)
             log(f"{key}: carried {len(new)} new tag(s): {', '.join(new[:10])}"
                 + (" ..." if len(new) > 10 else ""))
         if moved:
@@ -1168,7 +1189,8 @@ def push_tags(buzz_owner, repo_id, gh_repo, token, state):
             halt(state, key, "tag-moved",
                  f"These tags point at different objects on Buzz and GitHub. The mirror "
                  f"never moves a tag; cut a new tag on Buzz instead, or delete the "
-                 f"GitHub one by hand if nothing has synced it.\n{lines}")
+                 f"GitHub one by hand if nothing has synced it.\n{lines}",
+                 sticky=",".join(moved))
             return False
         clear_halt(state, key)
     except Exception as e:  # noqa: BLE001 - tags must not stop the tick

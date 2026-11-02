@@ -1233,6 +1233,46 @@ check("once fixed by hand, the next run carries it", sync.push_tags(OWNER1, "r",
 check("v1 now matches buzz", tag_obj(GITHUB, "v1") == moved_to)
 check("the halt clears", st.get("r@tags") == {})
 
+work, base = scenario("push tags: a changed moved set posts again; recovery wording")
+tag(work, "a"); tag(work, "b")
+sh("git", "push", "-q", BUZZ, "refs/tags/a", "refs/tags/b", cwd=work)
+sh("git", "push", "-q", GITHUB, "refs/tags/a", "refs/tags/b", cwd=work)
+commit(work, "later")
+tag(work, "a")
+sh("git", "push", "-q", "--force", BUZZ, "refs/tags/a", cwd=work)
+st = {}
+sync.push_tags(OWNER1, "r", "o/r", "tok", st)
+check("first moved set posts once", len(POSTS) == 1 and "`a`" in POSTS[0])
+sh("git", "push", "-q", GITHUB, ":refs/tags/a", cwd=work)
+tag(work, "b")
+sh("git", "push", "-q", "--force", BUZZ, "refs/tags/b", cwd=work)
+sync.push_tags(OWNER1, "r", "o/r", "tok", st)
+check("a different moved set posts again, naming the new tag",
+      len(POSTS) == 2 and "`b`" in POSTS[1] and "`a`" not in POSTS[1])
+sh("git", "push", "-q", GITHUB, ":refs/tags/b", cwd=work)
+sync.push_tags(OWNER1, "r", "o/r", "tok", st)
+check("recovery post does not talk about deploys",
+      len(POSTS) == 3 and "recovered" in POSTS[2] and "Deploys" not in POSTS[2])
+
+work, base = scenario("push tags: chunked, and the private namespace is emptied")
+for n in ("c1", "c2", "c3"):
+    tag(work, n)
+sh("git", "push", "-q", BUZZ, "refs/tags/c1", "refs/tags/c2", "refs/tags/c3", cwd=work)
+saved_chunk, sync.TAG_CHUNK = sync.TAG_CHUNK, 2
+check("carry in chunks succeeds", sync.push_tags(OWNER1, "r", "o/r", "tok", {}) is True)
+sync.TAG_CHUNK = saved_chunk
+check("all three tags carried", all(tag_obj(GITHUB, n) == base for n in ("c1", "c2", "c3")))
+check("refs/buzz-tags is empty afterwards",
+      subprocess.run(["git", "-C", sync.ensure_repo("r"), "for-each-ref", "refs/buzz-tags/"],
+                     capture_output=True, text=True).stdout == "")
+sh("git", "push", "-q", BUZZ, ":refs/tags/c1", cwd=work)
+sh("git", "tag", "-d", "c1", cwd=work)
+sh("git", "-c", "tag.gpgsign=false", "tag", "c1/sub", base, cwd=work)
+sh("git", "push", "-q", BUZZ, "refs/tags/c1/sub", cwd=work)
+sh("git", "push", "-q", GITHUB, ":refs/tags/c1", cwd=work)
+check("a deleted tag's name can later be a prefix (no stale local ref blocks it)",
+      sync.push_tags(OWNER1, "r", "o/r", "tok", {}) is True and tag_obj(GITHUB, "c1/sub") == base)
+
 work, base = scenario("push tags: github unreachable halts r@tags")
 tag(work, "v1")
 sh("git", "push", "-q", BUZZ, "refs/tags/v1", cwd=work)
