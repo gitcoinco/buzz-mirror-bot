@@ -1163,6 +1163,152 @@ check("no branch carry while main is failing", calls == [])
 sync.push_branch, sync.reconcile, sync.discover = real_push_branch, real_reconcile, real_discover
 sync.PUSH_BRANCHES = []
 
+# MIRROR_PUSH_TAGS: Buzz tags reach GitHub, new ones only, never forced.
+def tag_obj(repo, name):
+    return subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", f"refs/tags/{name}"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def tag(work, name, annotated=False, at="HEAD"):
+    args = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "tag.gpgsign=false", "tag", "-f"]
+    args += (["-a", "-m", name] if annotated else []) + [name, at]
+    sh(*args, cwd=work)
+
+
+for raw, want in (("", False), ("0", False), ("no", False), ("1", True), (" TRUE ", True), ("yes", True)):
+    check(f"push tags parse {raw!r}", sync.read_push_tags(raw) is want)
+try:
+    sync.read_push_tags("on")
+    check("push tags refuse 'on'", False)
+except SystemExit:
+    check("push tags refuse 'on'", True)
+
+work, base = scenario("push tags: none on buzz")
+st = {}
+check("no tags is not an error", sync.push_tags(OWNER1, "r", "o/r", "tok", st) is True)
+check("and creates nothing", tag_obj(GITHUB, "v1") == "")
+
+work, base = scenario("push tags: new lightweight and annotated tags are carried")
+pinned = commit(work, "pinned, not on main")
+tag(work, "v1")
+tag(work, "v2-annotated", annotated=True)
+sh("git", "push", "-q", BUZZ, "refs/tags/v1", "refs/tags/v2-annotated", cwd=work)
+sh("git", "-c", "tag.gpgsign=false", "tag", "gh-only", base, cwd=work)
+sh("git", "push", "-q", GITHUB, "refs/tags/gh-only", cwd=work)
+st = {}
+check("carry reports success", sync.push_tags(OWNER1, "r", "o/r", "tok", st) is True)
+check("lightweight tag on github at buzz's object", tag_obj(GITHUB, "v1") == tag_obj(BUZZ, "v1") == pinned)
+check("annotated tag object carried as-is", tag_obj(GITHUB, "v2-annotated") == tag_obj(BUZZ, "v2-annotated"))
+check("the commit only a tag names is now on github",
+      subprocess.run(["git", "-C", GITHUB, "cat-file", "-e", pinned]).returncode == 0)
+check("a github-only tag is left alone", tag_obj(GITHUB, "gh-only") == base)
+check("main untouched", tip(GITHUB) == base)
+check("nothing lands in the clone's refs/tags",
+      subprocess.run(["git", "-C", sync.ensure_repo("r"), "for-each-ref", "refs/tags"],
+                     capture_output=True, text=True).stdout == "")
+check("no halt, no post", st.get("r@tags") == {} and POSTS == [])
+check("a second run is a no-op", sync.push_tags(OWNER1, "r", "o/r", "tok", st) is True)
+
+work, base = scenario("push tags: a moved tag halts and is never forced")
+old = commit(work, "first")
+tag(work, "v1")
+sh("git", "push", "-q", BUZZ, "refs/tags/v1", cwd=work)
+sh("git", "push", "-q", GITHUB, "refs/tags/v1", cwd=work)
+moved_to = commit(work, "second")
+tag(work, "v1")
+tag(work, "v2")
+sh("git", "push", "-q", "--force", BUZZ, "refs/tags/v1", "refs/tags/v2", cwd=work)
+st = {"r": {}}
+check("a moved tag reports failure", sync.push_tags(OWNER1, "r", "o/r", "tok", st) is False)
+check("github's v1 is not moved", tag_obj(GITHUB, "v1") == old)
+check("the new tag v2 is still carried", tag_obj(GITHUB, "v2") == moved_to)
+check("it halts as r@tags / tag-moved", st.get("r@tags", {}).get("halted") == "tag-moved")
+check("main's state untouched", st["r"] == {})
+check("one post naming the tag, saying main is unaffected",
+      len(POSTS) == 1 and "`v1`" in POSTS[0] and "`main` is unaffected" in POSTS[0])
+sync.push_tags(OWNER1, "r", "o/r", "tok", st)
+check("a repeat tick does not post again", len(POSTS) == 1)
+sh("git", "push", "-q", GITHUB, ":refs/tags/v1", cwd=work)
+check("once fixed by hand, the next run carries it", sync.push_tags(OWNER1, "r", "o/r", "tok", st) is True)
+check("v1 now matches buzz", tag_obj(GITHUB, "v1") == moved_to)
+check("the halt clears", st.get("r@tags") == {})
+
+work, base = scenario("push tags: a changed moved set posts again; recovery wording")
+tag(work, "a"); tag(work, "b")
+sh("git", "push", "-q", BUZZ, "refs/tags/a", "refs/tags/b", cwd=work)
+sh("git", "push", "-q", GITHUB, "refs/tags/a", "refs/tags/b", cwd=work)
+commit(work, "later")
+tag(work, "a")
+sh("git", "push", "-q", "--force", BUZZ, "refs/tags/a", cwd=work)
+st = {}
+sync.push_tags(OWNER1, "r", "o/r", "tok", st)
+check("first moved set posts once", len(POSTS) == 1 and "`a`" in POSTS[0])
+sh("git", "push", "-q", GITHUB, ":refs/tags/a", cwd=work)
+tag(work, "b")
+sh("git", "push", "-q", "--force", BUZZ, "refs/tags/b", cwd=work)
+sync.push_tags(OWNER1, "r", "o/r", "tok", st)
+check("a different moved set posts again, naming the new tag",
+      len(POSTS) == 2 and "`b`" in POSTS[1] and "`a`" not in POSTS[1])
+sh("git", "push", "-q", GITHUB, ":refs/tags/b", cwd=work)
+sync.push_tags(OWNER1, "r", "o/r", "tok", st)
+check("recovery post does not talk about deploys",
+      len(POSTS) == 3 and "recovered" in POSTS[2] and "Deploys" not in POSTS[2])
+
+work, base = scenario("push tags: chunked, and the private namespace is emptied")
+for n in ("c1", "c2", "c3"):
+    tag(work, n)
+sh("git", "push", "-q", BUZZ, "refs/tags/c1", "refs/tags/c2", "refs/tags/c3", cwd=work)
+saved_chunk, sync.TAG_CHUNK = sync.TAG_CHUNK, 2
+check("carry in chunks succeeds", sync.push_tags(OWNER1, "r", "o/r", "tok", {}) is True)
+sync.TAG_CHUNK = saved_chunk
+check("all three tags carried", all(tag_obj(GITHUB, n) == base for n in ("c1", "c2", "c3")))
+check("refs/buzz-tags is empty afterwards",
+      subprocess.run(["git", "-C", sync.ensure_repo("r"), "for-each-ref", "refs/buzz-tags/"],
+                     capture_output=True, text=True).stdout == "")
+sh("git", "push", "-q", BUZZ, ":refs/tags/c1", cwd=work)
+sh("git", "tag", "-d", "c1", cwd=work)
+sh("git", "-c", "tag.gpgsign=false", "tag", "c1/sub", base, cwd=work)
+sh("git", "push", "-q", BUZZ, "refs/tags/c1/sub", cwd=work)
+sh("git", "push", "-q", GITHUB, ":refs/tags/c1", cwd=work)
+check("a deleted tag's name can later be a prefix (no stale local ref blocks it)",
+      sync.push_tags(OWNER1, "r", "o/r", "tok", {}) is True and tag_obj(GITHUB, "c1/sub") == base)
+
+work, base = scenario("push tags: github unreachable halts r@tags")
+tag(work, "v1")
+sh("git", "push", "-q", BUZZ, "refs/tags/v1", cwd=work)
+real_github_url = sync.github_url
+sync.github_url = lambda gh_repo, token: os.path.join(TMP, "missing.git")
+st = {}
+check("failure reported", sync.push_tags(OWNER1, "r", "o/r", "tok", st) is False)
+check("halt reason push-tags-failed", st.get("r@tags", {}).get("halted") == "push-tags-failed")
+sync.github_url = real_github_url
+
+# Through tick(): on only when PUSH_TAGS is set; a moved tag fails the tick, main still mirrors.
+sync.reconcile, sync.discover = REAL_RECONCILE, (lambda: ([("r", OWNER1, "o/r", "tok")], True))
+sync.load_state, sync.save_state = REAL_LOAD_STATE, REAL_SAVE_STATE
+work, base = scenario("tick: tags off by default")
+tag(work, "v1")
+sh("git", "push", "-q", BUZZ, "refs/tags/v1", cwd=work)
+sync.PUSH_TAGS = False
+os.makedirs(os.path.join(TMP, "state"), exist_ok=True)
+sync.tick()
+check("with MIRROR_PUSH_TAGS unset no tag is carried", tag_obj(GITHUB, "v1") == "")
+sync.PUSH_TAGS = True
+check("with it set the tick carries the tag", sync.tick() is True and tag_obj(GITHUB, "v1") == base)
+work, base = scenario("tick: moved tag fails the tick, main still mirrors")
+tag(work, "v1")
+sh("git", "push", "-q", BUZZ, "refs/tags/v1", cwd=work)
+sh("git", "push", "-q", GITHUB, "refs/tags/v1", cwd=work)
+new_main = commit(work, "main work")
+tag(work, "v1")
+sh("git", "push", "-q", "--force", BUZZ, "main:main", "refs/tags/v1", cwd=work)
+os.makedirs(os.path.join(TMP, "state"), exist_ok=True)
+check("the tick fails", sync.tick() is False)
+check("main mirrored in the same tick", tip(GITHUB) == new_main)
+check("github's v1 not moved", tag_obj(GITHUB, "v1") == base)
+sync.PUSH_TAGS = False
+sync.discover = real_discover
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("\nFAILED" if FAILED else "\nall passed")
 sys.exit(1 if FAILED else 0)

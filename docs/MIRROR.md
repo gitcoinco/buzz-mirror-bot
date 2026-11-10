@@ -42,6 +42,19 @@ head was deployed last, and the deploy webhook fires from GitHub. Under the `mai
 such deploy would be a divergence, and the halt would stop `main` too. A failure here halts under
 its own key, `<repo>@<branch>`, so `main` keeps mirroring. `main` itself cannot be listed.
 
+### Tags: one way, new only, never forced
+
+With `MIRROR_PUSH_TAGS=1` (default off; aei's `run-once.sh` sets it), every tag Buzz has and
+GitHub lacks is pushed to GitHub, without force, after `main` and the push branches. Pins name tags
+(cargo `tag =`, lexicon and guide pins), and a pin that names a tag GitHub does not have fails every
+build that fetches from GitHub. The commits those tags name come along with them, so a commit that
+is only reachable from a tag is on GitHub too.
+
+A tag that exists on both sides with different objects is never rewritten in either direction:
+something may already have synced the old one, and the rule is to cut a new tag. The new tags are
+still carried, then the repo halts under `<repo>@tags` (`tag-moved`), naming the tags. `main` and the
+push branches keep mirroring. Tags that only GitHub has are left alone.
+
 ### GitHub ahead is an update, not an error
 
 A strict ancestor is a fast-forward in either direction, and adopting one needs no judgement.

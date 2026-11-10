@@ -232,6 +232,21 @@ def read_push_branches(raw):
 
 PUSH_BRANCHES = read_push_branches(os.environ.get("MIRROR_PUSH_BRANCHES", ""))
 
+
+def read_push_tags(raw):
+    """MIRROR_PUSH_TAGS: carry tags one way, Buzz to GitHub, never forced.
+    Off unless set to 1/true/yes. Anything else that is not empty is refused,
+    because a typo here would quietly stop new tags from reaching GitHub."""
+    v = (raw or "").strip().lower()
+    if v in ("", "0", "false", "no"):
+        return False
+    if v in ("1", "true", "yes"):
+        return True
+    raise SystemExit(f"MIRROR_PUSH_TAGS must be 1/true/yes or 0/false/no, got {raw!r}")
+
+
+PUSH_TAGS = read_push_tags(os.environ.get("MIRROR_PUSH_TAGS", ""))
+
 def log(msg):
     """Unbuffered stdout - it is the run's journal entry and nothing else."""
     print(f"[{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}] {msg}", flush=True)
@@ -922,27 +937,36 @@ def open_pr(buzz_owner, repo_id, branch, sha, gh_repo):
 # --------------------------------------------------------------------------
 
 
-def halt(state, repo_id, reason, detail):
-    """Sticky by reason: re-post only when the reason changes, so a persistent
-    halt is one message rather than one per tick. The message names the cost,
+def halt(state, repo_id, reason, detail, sticky=None):
+    """Sticky by reason (and `sticky`, when given): re-post only when either
+    changes, so a persistent halt is one message rather than one per tick, but
+    a halt whose subject changed (a different set of moved tags) says so. The message names the cost,
     because 'mirror halted' reads as cosmetic and it is not - Coolify deploys
     from GitHub, so a halt freezes this repo's deploys."""
     prev = state.get(repo_id, {})
-    if prev.get("halted") == reason:
+    if prev.get("halted") == reason and prev.get("sticky") == sticky:
         return
     state[repo_id] = {"halted": reason, "since": int(time.time())}
+    if sticky is not None:
+        state[repo_id]["sticky"] = sticky
     save_state(state)
     log(f"HALT {repo_id}: {reason} - {detail}")
-    cost = ("Deploys from this branch are frozen until this is resolved. "
-            "`main` is unaffected." if "@" in repo_id else
-            "Deploys for this repo are frozen until this is resolved.")
+    if repo_id.endswith("@tags"):
+        cost = ("Tags are not carried to GitHub until this is resolved, so a pin "
+                "that names a new tag fails there. `main` is unaffected.")
+    elif "@" in repo_id:
+        cost = ("Deploys from this branch are frozen until this is resolved. "
+                "`main` is unaffected.")
+    else:
+        cost = "Deploys for this repo are frozen until this is resolved."
     post(f"**Mirror halted: `{repo_id}`** (`{reason}`)\n\n{detail}\n\n{cost}")
 
 
 def clear_halt(state, repo_id):
     if state.get(repo_id, {}).get("halted"):
         log(f"{repo_id}: halt cleared")
-        post(f"Mirror recovered: `{repo_id}` is in sync again. Deploys unfrozen.")
+        post(f"Mirror recovered: `{repo_id}` is in sync again."
+             + ("" if repo_id.endswith("@tags") else " Deploys unfrozen."))
     state[repo_id] = {}
     save_state(state)
 
@@ -1098,6 +1122,83 @@ def push_branch(buzz_owner, repo_id, gh_repo, token, branch, state):
     return True
 
 
+def remote_tags(d, url):
+    """{tag name: the object the tag ref names} from ls-remote. The object is
+    the tag object for an annotated tag, so a re-tag with the same target but
+    a new message still counts as moved; peeled `^{}` lines are skipped."""
+    tags = {}
+    for line in git(d, "ls-remote", "--tags", url).splitlines():
+        if "\t" not in line:
+            continue
+        sha, ref = line.split("\t", 1)
+        if ref.startswith("refs/tags/") and not ref.endswith("^{}"):
+            tags[ref[len("refs/tags/"):]] = sha
+    return tags
+
+
+TAG_CHUNK = 100  # refspecs per fetch/push: bounds one pack on a first enable
+
+
+def drop_buzz_tags(d):
+    refs = git(d, "for-each-ref", "--format=%(refname)", "refs/buzz-tags/").split()
+    for r in refs:
+        git(d, "update-ref", "-d", r)
+
+
+def push_tags(buzz_owner, repo_id, gh_repo, token, state):
+    """Carry Buzz's tags to GitHub (MIRROR_PUSH_TAGS).
+
+    Pins name tags (cargo `tag =`, guide and lexicon pins), so a tag that is on
+    Buzz but not on GitHub breaks every build that pins from GitHub. New tags
+    are pushed without force. A tag that exists on both sides with different
+    objects is never rewritten: something may already have synced the old one,
+    and the rule is to cut a new tag instead. That halts under `<repo>@tags`
+    after the new tags are carried, so main and the push branches keep going.
+    Tags only GitHub has are left alone."""
+    key = f"{repo_id}@tags"
+    d = ensure_repo(repo_id)
+    try:
+        buzz = buzz_url(buzz_owner, repo_id)
+        buzz_tags = remote_tags(d, buzz)
+        if not buzz_tags:
+            clear_halt(state, key)
+            return True
+        gh = github_url(gh_repo, token)
+        gh_tags = remote_tags(d, gh)
+        new = sorted(n for n in buzz_tags if n not in gh_tags)
+        moved = sorted(n for n in buzz_tags if n in gh_tags and gh_tags[n] != buzz_tags[n])
+        if new:
+            # Into a private namespace, never refs/tags: this clone is shared
+            # with main's reconcile, which fetches with --no-tags. Emptied
+            # before and after, so a deleted Buzz tag `x` can never block a
+            # later `x/y` (ref D/F conflict) and nothing pins dead objects.
+            try:
+                drop_buzz_tags(d)
+                for i in range(0, len(new), TAG_CHUNK):
+                    chunk = new[i:i + TAG_CHUNK]
+                    git(d, "fetch", "-q", "--no-tags", buzz,
+                        *[f"+refs/tags/{n}:refs/buzz-tags/{n}" for n in chunk])
+                    git(d, "push", gh, *[f"refs/buzz-tags/{n}:refs/tags/{n}" for n in chunk])
+            finally:
+                drop_buzz_tags(d)
+            log(f"{key}: carried {len(new)} new tag(s): {', '.join(new[:10])}"
+                + (" ..." if len(new) > 10 else ""))
+        if moved:
+            lines = "\n".join(f"- `{n}`: Buzz `{buzz_tags[n][:7]}`, GitHub `{gh_tags[n][:7]}`"
+                              for n in moved[:20])
+            halt(state, key, "tag-moved",
+                 f"These tags point at different objects on Buzz and GitHub. The mirror "
+                 f"never moves a tag; cut a new tag on Buzz instead, or delete the "
+                 f"GitHub one by hand if nothing has synced it.\n{lines}",
+                 sticky=",".join(moved))
+            return False
+        clear_halt(state, key)
+    except Exception as e:  # noqa: BLE001 - tags must not stop the tick
+        halt(state, key, "push-tags-failed", f"```\n{str(e)[:800]}\n```")
+        return False
+    return True
+
+
 def tick():
     state = load_state()
     # Discovery re-runs every tick rather than being cached: installation tokens
@@ -1155,6 +1256,8 @@ def tick():
         for branch in PUSH_BRANCHES:
             if push_branch(buzz_owner, repo_id, gh_repo, token, branch, state) is False:
                 ok = False
+        if PUSH_TAGS and push_tags(buzz_owner, repo_id, gh_repo, token, state) is False:
+            ok = False
     if ok:
         touch_last_success()
     return ok
