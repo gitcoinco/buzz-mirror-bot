@@ -16,3 +16,7 @@ images:
 # dispatcher treats "zero matched apps" as a FAILURE unless build-only is
 # declared here explicitly.
 deploy: none
+
+# No public URL, so no uptime targets (MON2). The key is required: the dispatcher
+# refuses a .fleet-build.yml without `monitor:` and posts the push red to #devops.
+monitor: []
